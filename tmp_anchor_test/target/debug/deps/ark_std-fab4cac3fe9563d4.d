@@ -1,0 +1,12 @@
+C:\projects\SukukCoin\tmp_anchor_test\target\debug\deps\ark_std-fab4cac3fe9563d4.d: C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\lib.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\io\mod.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\io\error.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\error.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\rand_helper.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\perf_trace.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\iterable\mod.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\iterable\rev.rs
+
+C:\projects\SukukCoin\tmp_anchor_test\target\debug\deps\libark_std-fab4cac3fe9563d4.rmeta: C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\lib.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\io\mod.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\io\error.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\error.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\rand_helper.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\perf_trace.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\iterable\mod.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\iterable\rev.rs
+
+C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\lib.rs:
+C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\io\mod.rs:
+C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\io\error.rs:
+C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\error.rs:
+C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\rand_helper.rs:
+C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\perf_trace.rs:
+C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\iterable\mod.rs:
+C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\ark-std-0.4.0\src\iterable\rev.rs:

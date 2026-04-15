@@ -1,0 +1,14 @@
+[workspace]
+members = []
+
+[package]
+name = "tmp_anchor_test"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "tmp_anchor_test"
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+anchor-lang = "0.30.1"

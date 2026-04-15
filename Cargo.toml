@@ -1,0 +1,7 @@
+[workspace]
+members = [
+    "programs/sukukcoin",
+    "crates/interfaces",
+    "bots/executor",
+]
+resolver = "2"

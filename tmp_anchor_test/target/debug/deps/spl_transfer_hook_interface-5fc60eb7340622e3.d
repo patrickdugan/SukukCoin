@@ -1,0 +1,9 @@
+C:\projects\SukukCoin\tmp_anchor_test\target\debug\deps\spl_transfer_hook_interface-5fc60eb7340622e3.d: C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\spl-transfer-hook-interface-0.6.5\src\lib.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\spl-transfer-hook-interface-0.6.5\src\error.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\spl-transfer-hook-interface-0.6.5\src\instruction.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\spl-transfer-hook-interface-0.6.5\src\offchain.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\spl-transfer-hook-interface-0.6.5\src\onchain.rs
+
+C:\projects\SukukCoin\tmp_anchor_test\target\debug\deps\libspl_transfer_hook_interface-5fc60eb7340622e3.rmeta: C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\spl-transfer-hook-interface-0.6.5\src\lib.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\spl-transfer-hook-interface-0.6.5\src\error.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\spl-transfer-hook-interface-0.6.5\src\instruction.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\spl-transfer-hook-interface-0.6.5\src\offchain.rs C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\spl-transfer-hook-interface-0.6.5\src\onchain.rs
+
+C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\spl-transfer-hook-interface-0.6.5\src\lib.rs:
+C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\spl-transfer-hook-interface-0.6.5\src\error.rs:
+C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\spl-transfer-hook-interface-0.6.5\src\instruction.rs:
+C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\spl-transfer-hook-interface-0.6.5\src\offchain.rs:
+C:\Users\patri\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\spl-transfer-hook-interface-0.6.5\src\onchain.rs:

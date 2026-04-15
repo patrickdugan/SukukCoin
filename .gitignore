@@ -1,0 +1,6 @@
+/target
+/target/**
+/programs/*/target
+/programs/*/target/**
+/dist
+/node_modules

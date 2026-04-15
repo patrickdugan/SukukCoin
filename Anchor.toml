@@ -1,0 +1,10 @@
+[programs.sukukcoin]
+address = "11111111111111111111111111111111"
+path = "programs/sukukcoin"
+
+[provider]
+cluster = "devnet"
+wallet = "~/.config/solana/id.json"
+
+[scripts]
+build = "anchor build"
