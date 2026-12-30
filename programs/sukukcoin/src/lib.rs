@@ -105,11 +105,24 @@ pub mod sukukcoin {
         );
 
         let strategy = &mut ctx.accounts.strategy_state;
-        let strategy_key = strategy.key();
         let now = Clock::get()?.unix_timestamp;
-        let authority_bump = pda_bump(ctx.program_id, &[STRATEGY_SEED, strategy_key.as_ref()]);
-        let authority_seeds = [STRATEGY_SEED, strategy_key.as_ref(), &[authority_bump]];
-        let authority_signer: &[&[&[u8]]] = &[&authority_seeds];
+        let rent = Rent::get()?;
+        let authority_bump = ctx.bumps.strategy_state;
+        let authority_seeds: &[&[u8]] = &[STRATEGY_SEED, &[authority_bump]];
+        let authority_signer: &[&[&[u8]]] = &[authority_seeds];
+
+        // Calculate shares against live pre-deposit NAV (excluding rent-exempt reserve)
+        // and round down so deposits can never dilute or drain existing shareholders.
+        let pre_vault_available =
+            available_lamports(&ctx.accounts.strategy_vault.to_account_info(), &rent);
+        let pre_deposit_nav =
+            recompute_total_nav(pre_vault_available, strategy.offchain_nav_lamports)?;
+        let shares_to_mint = calculate_shares_for_deposit(
+            amount_lamports,
+            strategy.total_shares,
+            pre_deposit_nav,
+        )?;
+        require!(shares_to_mint > 0, StrategyError::ArithmeticUnderflow);
 
         let transfer_ctx = CpiContext::new(
             ctx.accounts.system_program.to_account_info(),
@@ -119,13 +132,8 @@ pub mod sukukcoin {
             },
         );
         anchor_lang::system_program::transfer(transfer_ctx, amount_lamports)?;
-        let vault_lamports = ctx.accounts.strategy_vault.to_account_info().lamports();
-        let shares_to_mint = calculate_shares_for_deposit(
-            amount_lamports,
-            strategy.total_shares,
-            strategy.total_nav_lamports,
-        )?;
-        require!(shares_to_mint > 0, StrategyError::ArithmeticUnderflow);
+        let post_vault_available =
+            available_lamports(&ctx.accounts.strategy_vault.to_account_info(), &rent);
 
         let mint_ctx = CpiContext::new_with_signer(
             ctx.accounts.token_program.to_account_info(),
@@ -143,7 +151,7 @@ pub mod sukukcoin {
             .checked_add(shares_to_mint)
             .ok_or(StrategyError::ArithmeticOverflow)?;
         strategy.total_nav_lamports =
-            recompute_total_nav(vault_lamports, strategy.offchain_nav_lamports)?;
+            recompute_total_nav(post_vault_available, strategy.offchain_nav_lamports)?;
         strategy.last_nav_snapshot_unix = now;
 
         emit!(SharesIssued {
@@ -161,8 +169,35 @@ pub mod sukukcoin {
         let strategy = &mut ctx.accounts.strategy_state;
         let dao_state = &mut ctx.accounts.dao_state;
         let now = Clock::get()?.unix_timestamp;
+        let rent = Rent::get()?;
+        require!(
+            dao_state.redemption_fee_bps <= 10_000,
+            StrategyError::InvalidFeeBasisPoints
+        );
         require!(
             shares <= strategy.total_shares,
+            StrategyError::InsufficientStrategyLiquidity
+        );
+
+        let vault_info = ctx.accounts.strategy_vault.to_account_info();
+        let pre_vault_available = available_lamports(&vault_info, &rent);
+        let current_nav =
+            recompute_total_nav(pre_vault_available, strategy.offchain_nav_lamports)?;
+        let gross_lamports =
+            shares_to_gross_lamports(shares, strategy.total_shares, current_nav)?;
+        require!(gross_lamports > 0, StrategyError::ArithmeticUnderflow);
+        let fee_u128 = u128::from(gross_lamports)
+            .checked_mul(u128::from(dao_state.redemption_fee_bps))
+            .ok_or(StrategyError::ArithmeticOverflow)?
+            .checked_div(BASIS_POINTS)
+            .ok_or(StrategyError::ArithmeticOverflow)?;
+        let fee = u64::try_from(fee_u128).map_err(|_| StrategyError::ArithmeticOverflow)?;
+        let net = gross_lamports
+            .checked_sub(fee)
+            .ok_or(StrategyError::ArithmeticUnderflow)?;
+
+        require!(
+            pre_vault_available >= gross_lamports,
             StrategyError::InsufficientStrategyLiquidity
         );
 
@@ -176,53 +211,25 @@ pub mod sukukcoin {
         );
         token::burn(mint_ctx, shares)?;
 
-        let gross_lamports =
-            shares_to_gross_lamports(shares, strategy.total_shares, strategy.total_nav_lamports)?;
-        let fee = (u128::from(gross_lamports) * u128::from(dao_state.redemption_fee_bps))
-            .checked_div(BASIS_POINTS)
-            .ok_or(StrategyError::ArithmeticOverflow)? as u64;
-        let net = gross_lamports
-            .checked_sub(fee)
-            .ok_or(StrategyError::ArithmeticUnderflow)?;
-
-        require!(
-            ctx.accounts.strategy_vault.to_account_info().lamports() >= gross_lamports,
-            StrategyError::InsufficientStrategyLiquidity
-        );
-
-        let strategy_key = strategy.key();
-        let treasury_bump = pda_bump(ctx.program_id, &[DAO_TREASURY_SEED, strategy_key.as_ref()]);
-        let vault_bump = pda_bump(ctx.program_id, &[VAULT_SEED, strategy_key.as_ref()]);
-        let treasury_seed = [DAO_TREASURY_SEED, strategy_key.as_ref(), &[treasury_bump]];
-        let vault_seed = [VAULT_SEED, strategy_key.as_ref(), &[vault_bump]];
-        let _treasury_signer: &[&[&[u8]]] = &[&treasury_seed];
-        let vault_signer: &[&[&[u8]]] = &[&vault_seed];
-
         if fee > 0 {
-            let to_treasury_ctx = CpiContext::new_with_signer(
-                ctx.accounts.system_program.to_account_info(),
-                anchor_lang::system_program::Transfer {
-                    from: ctx.accounts.strategy_vault.to_account_info(),
-                    to: ctx.accounts.dao_treasury.to_account_info(),
-                },
-                vault_signer,
-            );
-            anchor_lang::system_program::transfer(to_treasury_ctx, fee)?;
+            transfer_pda_lamports(
+                &vault_info,
+                &ctx.accounts.dao_treasury.to_account_info(),
+                fee,
+                &rent,
+            )?;
         }
 
         if net > 0 {
-            let payout_ctx = CpiContext::new_with_signer(
-                ctx.accounts.system_program.to_account_info(),
-                anchor_lang::system_program::Transfer {
-                    from: ctx.accounts.strategy_vault.to_account_info(),
-                    to: ctx.accounts.contributor.to_account_info(),
-                },
-                vault_signer,
-            );
-            anchor_lang::system_program::transfer(payout_ctx, net)?;
+            transfer_pda_lamports(
+                &vault_info,
+                &ctx.accounts.contributor.to_account_info(),
+                net,
+                &rent,
+            )?;
         }
 
-        let vault_lamports = ctx.accounts.strategy_vault.to_account_info().lamports();
+        let post_vault_available = available_lamports(&vault_info, &rent);
         strategy.total_shares = strategy
             .total_shares
             .checked_sub(shares)
@@ -236,7 +243,7 @@ pub mod sukukcoin {
             .checked_add(fee)
             .ok_or(StrategyError::ArithmeticOverflow)?;
         strategy.total_nav_lamports =
-            recompute_total_nav(vault_lamports, strategy.offchain_nav_lamports)?;
+            recompute_total_nav(post_vault_available, strategy.offchain_nav_lamports)?;
         strategy.last_nav_snapshot_unix = now;
 
         emit!(SharesRedeemed {
@@ -257,7 +264,10 @@ pub mod sukukcoin {
         let admin_key = ctx.accounts.admin.key();
         let dao_state = &mut ctx.accounts.dao_state;
         let now = Clock::get()?.unix_timestamp;
-        require!(admin_key == dao_state.admin, StrategyError::Unauthorized);
+        require!(
+            admin_key == dao_state.admin && admin_key == strategy.admin,
+            StrategyError::Unauthorized
+        );
         require!(
             amount <= dao_state.max_skg_mint_per_tx,
             StrategyError::MintAmountExceedsLimit
@@ -270,10 +280,9 @@ pub mod sukukcoin {
         )?;
 
         require!(amount <= u64::MAX / 2, StrategyError::ArithmeticOverflow);
-        let strategy_key = strategy.key();
-        let skg_bump = pda_bump(ctx.program_id, &[STRATEGY_SEED, strategy_key.as_ref()]);
-        let skg_authority_seed = [STRATEGY_SEED, strategy_key.as_ref(), &[skg_bump]];
-        let skg_authority_signer: &[&[&[u8]]] = &[&skg_authority_seed];
+        let authority_bump = ctx.bumps.strategy_state;
+        let authority_seeds: &[&[u8]] = &[STRATEGY_SEED, &[authority_bump]];
+        let skg_authority_signer: &[&[&[u8]]] = &[authority_seeds];
 
         let mint_ctx = CpiContext::new_with_signer(
             ctx.accounts.token_program.to_account_info(),
@@ -314,6 +323,11 @@ pub mod sukukcoin {
         let mut total_bps: u32 = 0;
         let mut seen: [Pubkey; MAX_ALLOCATION_SLOTS] = [Pubkey::default(); MAX_ALLOCATION_SLOTS];
         for i in 0..count {
+            require!(
+                asset_mints[i] != Pubkey::default(),
+                StrategyError::AssetMismatch
+            );
+            require!(allocation_bps[i] > 0, StrategyError::InvalidBasisPoints);
             for j in 0..i {
                 require!(asset_mints[i] != seen[j], StrategyError::DuplicateAsset);
             }
@@ -331,7 +345,10 @@ pub mod sukukcoin {
         let proposal = &mut ctx.accounts.proposal;
         let dao_state = &ctx.accounts.dao_state;
         let period = voting_period_secs.unwrap_or(dao_state.dao_vote_period_secs);
-        require!(period > 0, StrategyError::InvalidVotePeriod);
+        require!(
+            period > 0 && period >= dao_state.dao_vote_period_secs,
+            StrategyError::InvalidVotePeriod
+        );
 
         proposal.strategy = strategy.key();
         proposal.proposal_id = strategy.next_proposal_id;
@@ -447,15 +464,20 @@ pub mod sukukcoin {
             .checked_add(proposal.no_weight)
             .ok_or(StrategyError::ArithmeticOverflow)?;
         let skg_supply = ctx.accounts.skg_mint.supply;
-        let required_quorum = proportion_ceil(skg_supply, dao_state.dao_vote_quorum_bps, 10_000);
+        require!(
+            skg_supply > 0 && total_votes > 0,
+            StrategyError::ProposalFailedQuorum
+        );
+        let required_quorum =
+            proportion_ceil(skg_supply, dao_state.dao_vote_quorum_bps, 10_000)?;
         let required_approval =
-            proportion_ceil(skg_supply, dao_state.dao_vote_approval_bps, 10_000);
+            proportion_ceil(skg_supply, dao_state.dao_vote_approval_bps, 10_000)?;
         require!(
             total_votes >= required_quorum,
             StrategyError::ProposalFailedQuorum
         );
         require!(
-            proposal.yes_weight >= proposal.no_weight,
+            proposal.yes_weight > proposal.no_weight,
             StrategyError::ProposalFailedVotingMajority
         );
         require!(
@@ -463,6 +485,7 @@ pub mod sukukcoin {
             StrategyError::ProposalFailedApproval
         );
 
+        let rent = Rent::get()?;
         strategy.allocation_count = proposal.asset_count;
         strategy.asset_mints = proposal.asset_mints;
         strategy.allocation_bps = proposal.allocation_bps;
@@ -471,10 +494,10 @@ pub mod sukukcoin {
         strategy.asset_valuation_lamports = [0u64; MAX_ALLOCATION_SLOTS];
         strategy.asset_valuation_updated_at = [0i64; MAX_ALLOCATION_SLOTS];
         strategy.total_nav_lamports = recompute_total_nav(
-            ctx.accounts.strategy_vault.to_account_info().lamports(),
+            available_lamports(&ctx.accounts.strategy_vault.to_account_info(), &rent),
             strategy.offchain_nav_lamports,
         )?;
-        strategy.last_nav_snapshot_unix = Clock::get()?.unix_timestamp;
+        strategy.last_nav_snapshot_unix = now;
         proposal.status = ProposalStatus::Approved as u8;
         proposal.finalized_at = now;
         dao_state.last_allocation_finalize_at = now;
@@ -509,6 +532,16 @@ pub mod sukukcoin {
             proposal.voting_ends_at <= now,
             StrategyError::VotingPeriodNotOver
         );
+        // A passing proposal cannot be permissionlessly griefed/rejected.
+        let passed = proposal_passes(
+            proposal.yes_weight,
+            proposal.no_weight,
+            ctx.accounts.skg_mint.supply,
+            dao_state.dao_vote_quorum_bps,
+            dao_state.dao_vote_approval_bps,
+        )?;
+        require!(!passed, StrategyError::ProposalWrongState);
+
         proposal.status = ProposalStatus::Rejected as u8;
         proposal.finalized_at = now;
         dao_state.last_allocation_finalize_at = now;
@@ -532,20 +565,19 @@ pub mod sukukcoin {
         valuation_lamports: [u64; MAX_ALLOCATION_SLOTS],
     ) -> Result<()> {
         let strategy = &mut ctx.accounts.strategy_state;
+        let admin_key = ctx.accounts.admin.key();
         require!(
-            ctx.accounts.dao_state.admin == ctx.accounts.admin.key(),
+            ctx.accounts.dao_state.admin == admin_key && strategy.admin == admin_key,
             StrategyError::Unauthorized
         );
         require!(
             valuation_count <= MAX_ALLOCATION_SLOTS as u8,
             StrategyError::TooManyAssets
         );
-        if strategy.allocation_count > 0 {
-            require!(
-                valuation_count == strategy.allocation_count,
-                StrategyError::AssetCountMismatch
-            );
-        }
+        require!(
+            valuation_count == strategy.allocation_count,
+            StrategyError::AssetCountMismatch
+        );
         let count = usize::from(valuation_count);
         for i in 0..count {
             require!(
@@ -555,6 +587,7 @@ pub mod sukukcoin {
         }
 
         let now = Clock::get()?.unix_timestamp;
+        let rent = Rent::get()?;
         strategy.valuation_count = valuation_count;
         strategy.asset_valuation_lamports = [0u64; MAX_ALLOCATION_SLOTS];
         strategy.asset_valuation_updated_at = [0i64; MAX_ALLOCATION_SLOTS];
@@ -568,7 +601,7 @@ pub mod sukukcoin {
         }
         strategy.offchain_nav_lamports = offchain_total;
         strategy.total_nav_lamports = recompute_total_nav(
-            ctx.accounts.strategy_vault.to_account_info().lamports(),
+            available_lamports(&ctx.accounts.strategy_vault.to_account_info(), &rent),
             strategy.offchain_nav_lamports,
         )?;
         strategy.last_nav_snapshot_unix = now;
@@ -637,8 +670,9 @@ pub mod sukukcoin {
     ) -> Result<()> {
         let strategy = &mut ctx.accounts.strategy_state;
         let dao_state = &mut ctx.accounts.dao_state;
+        let admin_key = ctx.accounts.admin.key();
         require!(
-            dao_state.admin == ctx.accounts.admin.key(),
+            dao_state.admin == admin_key && strategy.admin == admin_key,
             StrategyError::Unauthorized
         );
         let now = Clock::get()?.unix_timestamp;
@@ -703,8 +737,10 @@ pub mod sukukcoin {
         let strategy = &mut ctx.accounts.strategy_state;
         let dao_state = &mut ctx.accounts.dao_state;
         let now = Clock::get()?.unix_timestamp;
+        let rent = Rent::get()?;
+        let admin_key = ctx.accounts.admin.key();
         require!(
-            dao_state.admin == ctx.accounts.admin.key(),
+            dao_state.admin == admin_key && strategy.admin == admin_key,
             StrategyError::Unauthorized
         );
         assert_cooldown_elapsed(
@@ -713,31 +749,20 @@ pub mod sukukcoin {
             now,
             StrategyError::DaoTreasuryReinvestCooldownActive,
         )?;
-        let treasury_lamports = ctx.accounts.dao_treasury.to_account_info().lamports();
-        let transfer_amount = if amount == 0 {
-            treasury_lamports
-        } else {
-            amount
-        };
+        let treasury_info = ctx.accounts.dao_treasury.to_account_info();
+        let vault_info = ctx.accounts.strategy_vault.to_account_info();
+        let treasury_available = available_lamports(&treasury_info, &rent);
+        let max_reinvest = treasury_available
+            .min(dao_state.dao_treasury_lamports)
+            .min(strategy.dao_treasury_lamports);
+        let transfer_amount = if amount == 0 { max_reinvest } else { amount };
         require!(transfer_amount > 0, StrategyError::AmountMustBePositive);
         require!(
-            transfer_amount <= treasury_lamports,
+            transfer_amount <= max_reinvest,
             StrategyError::InsufficientTreasuryLiquidity
         );
 
-        let strategy_key = strategy.key();
-        let treasury_bump = pda_bump(ctx.program_id, &[DAO_TREASURY_SEED, strategy_key.as_ref()]);
-        let treasury_seed = [DAO_TREASURY_SEED, strategy_key.as_ref(), &[treasury_bump]];
-        let treasury_signer: &[&[&[u8]]] = &[&treasury_seed];
-        let transfer_ctx = CpiContext::new_with_signer(
-            ctx.accounts.system_program.to_account_info(),
-            anchor_lang::system_program::Transfer {
-                from: ctx.accounts.dao_treasury.to_account_info(),
-                to: ctx.accounts.strategy_vault.to_account_info(),
-            },
-            treasury_signer,
-        );
-        anchor_lang::system_program::transfer(transfer_ctx, transfer_amount)?;
+        transfer_pda_lamports(&treasury_info, &vault_info, transfer_amount, &rent)?;
 
         strategy.dao_treasury_lamports = strategy
             .dao_treasury_lamports
@@ -748,7 +773,7 @@ pub mod sukukcoin {
             .checked_sub(transfer_amount)
             .ok_or(StrategyError::ArithmeticUnderflow)?;
         strategy.total_nav_lamports = recompute_total_nav(
-            ctx.accounts.strategy_vault.to_account_info().lamports(),
+            available_lamports(&vault_info, &rent),
             strategy.offchain_nav_lamports,
         )?;
         strategy.last_nav_snapshot_unix = now;
@@ -833,7 +858,7 @@ pub struct InitializeStrategy<'info> {
 pub struct IssueShares<'info> {
     #[account(mut)]
     pub contributor: Signer<'info>,
-    #[account(mut)]
+    #[account(mut, seeds = [STRATEGY_SEED], bump)]
     pub strategy_state: Account<'info, StrategyState>,
     #[account(
         mut,
@@ -847,7 +872,7 @@ pub struct IssueShares<'info> {
         constraint = contributor_skc_token_account.mint == strategy_state.skc_mint
     )]
     pub contributor_skc_token_account: Account<'info, TokenAccount>,
-    #[account(address = strategy_state.skc_mint)]
+    #[account(mut, address = strategy_state.skc_mint)]
     pub skc_mint: Account<'info, Mint>,
     pub token_program: Program<'info, Token>,
     pub system_program: Program<'info, System>,
@@ -857,7 +882,7 @@ pub struct IssueShares<'info> {
 pub struct RedeemShares<'info> {
     #[account(mut)]
     pub contributor: Signer<'info>,
-    #[account(mut)]
+    #[account(mut, seeds = [STRATEGY_SEED], bump)]
     pub strategy_state: Account<'info, StrategyState>,
     #[account(
         mut,
@@ -884,7 +909,7 @@ pub struct RedeemShares<'info> {
         constraint = contributor_skc_token_account.mint == strategy_state.skc_mint
     )]
     pub contributor_skc_token_account: Account<'info, TokenAccount>,
-    #[account(address = strategy_state.skc_mint)]
+    #[account(mut, address = strategy_state.skc_mint)]
     pub skc_mint: Account<'info, Mint>,
     pub token_program: Program<'info, Token>,
     pub system_program: Program<'info, System>,
@@ -894,7 +919,7 @@ pub struct RedeemShares<'info> {
 pub struct MintSkg<'info> {
     #[account(mut)]
     pub admin: Signer<'info>,
-    #[account(mut)]
+    #[account(mut, seeds = [STRATEGY_SEED], bump)]
     pub strategy_state: Account<'info, StrategyState>,
     #[account(
         mut,
@@ -908,7 +933,7 @@ pub struct MintSkg<'info> {
         constraint = recipient_skg_account.mint == strategy_state.skg_mint
     )]
     pub recipient_skg_account: Account<'info, TokenAccount>,
-    #[account(address = strategy_state.skg_mint)]
+    #[account(mut, address = strategy_state.skg_mint)]
     pub skg_mint: Account<'info, Mint>,
     pub token_program: Program<'info, Token>,
 }
@@ -917,7 +942,7 @@ pub struct MintSkg<'info> {
 pub struct CreateAllocationProposal<'info> {
     #[account(mut)]
     pub proposer: Signer<'info>,
-    #[account(mut)]
+    #[account(mut, seeds = [STRATEGY_SEED], bump)]
     pub strategy_state: Account<'info, StrategyState>,
     #[account(
         init,
@@ -947,11 +972,13 @@ pub struct CreateAllocationProposal<'info> {
 pub struct CastAllocationVote<'info> {
     #[account(mut)]
     pub voter: Signer<'info>,
-    #[account(mut)]
+    #[account(mut, seeds = [STRATEGY_SEED], bump)]
     pub strategy_state: Account<'info, StrategyState>,
     #[account(
         mut,
-        constraint = proposal.strategy == strategy_state.key()
+        constraint = proposal.strategy == strategy_state.key(),
+        seeds = [ALLOCATION_PROPOSAL_SEED, strategy_state.key().as_ref(), &proposal.proposal_id.to_le_bytes()],
+        bump
     )]
     pub proposal: Account<'info, AllocationProposal>,
     #[account(
@@ -979,13 +1006,19 @@ pub struct CastAllocationVote<'info> {
 
 #[derive(Accounts)]
 pub struct FinalizeAllocationProposal<'info> {
-    #[account(mut)]
+    #[account(mut, seeds = [STRATEGY_SEED], bump)]
     pub strategy_state: Account<'info, StrategyState>,
-    #[account(mut, constraint = proposal.strategy == strategy_state.key())]
+    #[account(
+        mut,
+        constraint = proposal.strategy == strategy_state.key(),
+        seeds = [ALLOCATION_PROPOSAL_SEED, strategy_state.key().as_ref(), &proposal.proposal_id.to_le_bytes()],
+        bump
+    )]
     pub proposal: Account<'info, AllocationProposal>,
     #[account(address = strategy_state.skg_mint)]
     pub skg_mint: Account<'info, Mint>,
     #[account(
+        mut,
         constraint = dao_state.strategy == strategy_state.key(),
         seeds = [DAO_STATE_SEED, strategy_state.key().as_ref()],
         bump
@@ -1003,12 +1036,14 @@ pub struct FinalizeAllocationProposal<'info> {
 pub struct CloseAllocationProposal<'info> {
     #[account(mut)]
     pub closer: Signer<'info>,
-    #[account(mut)]
+    #[account(mut, seeds = [STRATEGY_SEED], bump)]
     pub strategy_state: Account<'info, StrategyState>,
     #[account(
         mut,
         close = closer,
-        constraint = proposal.strategy == strategy_state.key()
+        constraint = proposal.strategy == strategy_state.key(),
+        seeds = [ALLOCATION_PROPOSAL_SEED, strategy_state.key().as_ref(), &proposal.proposal_id.to_le_bytes()],
+        bump
     )]
     pub proposal: Account<'info, AllocationProposal>,
     #[account(
@@ -1023,7 +1058,7 @@ pub struct CloseAllocationProposal<'info> {
 pub struct ReportAssetValuations<'info> {
     #[account(mut)]
     pub admin: Signer<'info>,
-    #[account(mut)]
+    #[account(mut, seeds = [STRATEGY_SEED], bump)]
     pub strategy_state: Account<'info, StrategyState>,
     #[account(
         mut,
@@ -1044,18 +1079,22 @@ pub struct ReportAssetValuations<'info> {
 pub struct CloseVoteRecord<'info> {
     #[account(mut)]
     pub closer: Signer<'info>,
-    #[account(mut)]
+    #[account(mut, seeds = [STRATEGY_SEED], bump)]
     pub strategy_state: Account<'info, StrategyState>,
     #[account(
         mut,
         close = closer,
-        constraint = vote_record.proposal == proposal.key()
+        constraint = vote_record.proposal == proposal.key(),
+        seeds = [ALLOCATION_VOTE_SEED, proposal.key().as_ref(), vote_record.voter.as_ref()],
+        bump
     )]
     pub vote_record: Account<'info, VoteRecord>,
     #[account(
         mut,
         constraint = proposal.strategy == strategy_state.key(),
-        constraint = proposal.status != ProposalStatus::Draft as u8 @ StrategyError::ProposalNotReadyForClose
+        constraint = proposal.status != ProposalStatus::Draft as u8 @ StrategyError::ProposalNotReadyForClose,
+        seeds = [ALLOCATION_PROPOSAL_SEED, strategy_state.key().as_ref(), &proposal.proposal_id.to_le_bytes()],
+        bump
     )]
     pub proposal: Account<'info, AllocationProposal>,
     #[account(
@@ -1070,7 +1109,7 @@ pub struct CloseVoteRecord<'info> {
 pub struct SetDaoParameters<'info> {
     #[account(mut)]
     pub admin: Signer<'info>,
-    #[account(mut)]
+    #[account(mut, seeds = [STRATEGY_SEED], bump)]
     pub strategy_state: Account<'info, StrategyState>,
     #[account(
         mut,
@@ -1085,7 +1124,7 @@ pub struct SetDaoParameters<'info> {
 pub struct ReinvestDaoTreasury<'info> {
     #[account(mut)]
     pub admin: Signer<'info>,
-    #[account(mut)]
+    #[account(mut, seeds = [STRATEGY_SEED], bump)]
     pub strategy_state: Account<'info, StrategyState>,
     #[account(
         mut,
@@ -1372,12 +1411,73 @@ pub enum StrategyError {
     ProposalNotReadyForClose,
 }
 
-pub fn proportion_ceil(value: u64, bps: u16, denominator: u32) -> u64 {
+pub fn proportion_ceil(value: u64, bps: u16, denominator: u32) -> Result<u64> {
+    require!(denominator > 0, StrategyError::InvalidBasisPoints);
     if bps == 0 {
-        return 0;
+        return Ok(0);
     }
-    ((u128::from(value) * u128::from(bps) + u128::from(denominator - 1)) / u128::from(denominator))
-        as u64
+    let denom = u128::from(denominator);
+    let prod = u128::from(value)
+        .checked_mul(u128::from(bps))
+        .ok_or(StrategyError::ArithmeticOverflow)?;
+    let num = prod
+        .checked_add(denom - 1)
+        .ok_or(StrategyError::ArithmeticOverflow)?;
+    let res = num
+        .checked_div(denom)
+        .ok_or(StrategyError::ArithmeticOverflow)?;
+    u64::try_from(res).map_err(|_| StrategyError::ArithmeticOverflow.into())
+}
+
+pub fn proposal_passes(
+    yes_weight: u64,
+    no_weight: u64,
+    skg_supply: u64,
+    quorum_bps: u16,
+    approval_bps: u16,
+) -> Result<bool> {
+    if skg_supply == 0 {
+        return Ok(false);
+    }
+    let total_votes = yes_weight
+        .checked_add(no_weight)
+        .ok_or(StrategyError::ArithmeticOverflow)?;
+    if total_votes == 0 {
+        return Ok(false);
+    }
+    let required_quorum = proportion_ceil(skg_supply, quorum_bps, 10_000)?;
+    let required_approval = proportion_ceil(skg_supply, approval_bps, 10_000)?;
+    Ok(total_votes >= required_quorum
+        && yes_weight > no_weight
+        && yes_weight >= required_approval)
+}
+
+pub fn available_lamports(account: &AccountInfo, rent: &Rent) -> u64 {
+    account
+        .lamports()
+        .saturating_sub(rent.minimum_balance(account.data_len()))
+}
+
+fn transfer_pda_lamports(
+    from: &AccountInfo,
+    to: &AccountInfo,
+    amount: u64,
+    rent: &Rent,
+) -> Result<()> {
+    let available = available_lamports(from, rent);
+    require!(
+        available >= amount,
+        StrategyError::InsufficientStrategyLiquidity
+    );
+    let mut from_lamports = from.try_borrow_mut_lamports()?;
+    let mut to_lamports = to.try_borrow_mut_lamports()?;
+    **from_lamports = (**from_lamports)
+        .checked_sub(amount)
+        .ok_or(StrategyError::ArithmeticUnderflow)?;
+    **to_lamports = (**to_lamports)
+        .checked_add(amount)
+        .ok_or(StrategyError::ArithmeticOverflow)?;
+    Ok(())
 }
 
 pub fn recompute_total_nav(vault_lamports: u64, offchain_nav_lamports: u64) -> Result<u64> {
@@ -1391,24 +1491,34 @@ pub fn calculate_shares_for_deposit(
     current_shares: u64,
     current_nav: u64,
 ) -> Result<u64> {
-    if current_shares == 0 || current_nav == 0 {
+    if current_shares == 0 {
         return Ok(deposit_lamports);
     }
+    require!(
+        current_nav > 0,
+        StrategyError::InsufficientStrategyLiquidity
+    );
 
+    // Round down on deposit so small deposits cannot mint free rounded-up shares.
     let numerator = u128::from(deposit_lamports)
         .checked_mul(u128::from(current_shares))
         .ok_or(StrategyError::ArithmeticOverflow)?;
     let denominator = u128::from(current_nav);
-    let shares = (numerator + denominator - 1).checked_div(denominator);
-    let shares = shares.ok_or(StrategyError::ArithmeticOverflow)?;
+    let shares = numerator
+        .checked_div(denominator)
+        .ok_or(StrategyError::ArithmeticOverflow)?;
     u64::try_from(shares).map_err(|_| StrategyError::ArithmeticOverflow.into())
 }
 
 pub fn shares_to_gross_lamports(shares: u64, total_shares: u64, total_nav: u64) -> Result<u64> {
+    require!(
+        total_shares > 0,
+        StrategyError::InsufficientStrategyLiquidity
+    );
     let numerator = u128::from(shares)
         .checked_mul(u128::from(total_nav))
         .ok_or(StrategyError::ArithmeticOverflow)?;
-    let denominator = u128::from(total_shares.max(1));
+    let denominator = u128::from(total_shares);
     let gross = numerator
         .checked_div(denominator)
         .ok_or(StrategyError::ArithmeticOverflow)?;
@@ -1453,6 +1563,51 @@ fn assert_delay_elapsed(
     Ok(())
 }
 
-fn pda_bump(program_id: &Pubkey, seeds: &[&[u8]]) -> u8 {
-    Pubkey::find_program_address(seeds, program_id).1
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deposit_rounds_down_preventing_dust_vault_drain() {
+        // 100 shares backed by 1,000,000 lamports => 1 share costs 10,000 lamports.
+        // A 1-lamport deposit MUST yield 0 shares (not 1 via ceil), preventing vault drain.
+        let shares = calculate_shares_for_deposit(1, 100, 1_000_000).unwrap();
+        assert_eq!(shares, 0);
+
+        // A 19,999-lamport deposit yields 1 share (floor), not 2.
+        let shares2 = calculate_shares_for_deposit(19_999, 100, 1_000_000).unwrap();
+        assert_eq!(shares2, 1);
+
+        // Initial deposit when total_shares == 0 mints 1:1.
+        assert_eq!(calculate_shares_for_deposit(50_000, 0, 0).unwrap(), 50_000);
+
+        // Non-zero shares with zero NAV fails closed instead of minting arbitrary 1:1 shares.
+        assert!(calculate_shares_for_deposit(1_000, 100, 0).is_err());
+    }
+
+    #[test]
+    fn shares_to_gross_lamports_rejects_zero_total_shares_and_rounds_down() {
+        assert!(shares_to_gross_lamports(1, 0, 1_000).is_err());
+        assert_eq!(shares_to_gross_lamports(1, 3, 10).unwrap(), 3);
+    }
+
+    #[test]
+    fn proportion_ceil_handles_zero_denominator_and_overflow_safely() {
+        assert!(proportion_ceil(100, 500, 0).is_err());
+        assert_eq!(proportion_ceil(100, 0, 10_000).unwrap(), 0);
+        assert_eq!(proportion_ceil(101, 5_000, 10_000).unwrap(), 51);
+        assert!(proportion_ceil(u64::MAX, 20_000, 10_000).is_err());
+    }
+
+    #[test]
+    fn proposal_passes_blocks_rejection_of_winning_proposals_and_requires_strict_majority() {
+        // Winning proposal: 60% yes, 10% no, quorum 50%, approval 50% -> passes (cannot be rejected).
+        assert!(proposal_passes(600, 100, 1_000, 5_000, 5_000).unwrap());
+        // Tied 50/50 does NOT pass strict majority.
+        assert!(!proposal_passes(500, 500, 1_000, 5_000, 5_000).unwrap());
+        // Zero SKG supply never passes.
+        assert!(!proposal_passes(0, 0, 0, 0, 0).unwrap());
+        // Below quorum fails.
+        assert!(!proposal_passes(400, 0, 1_000, 5_000, 3_000).unwrap());
+    }
 }
