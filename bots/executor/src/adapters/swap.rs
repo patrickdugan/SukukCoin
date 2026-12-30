@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
-use reqwest::{Client, StatusCode};
+use reqwest::{redirect::Policy, Client, StatusCode};
 use serde_json::json;
 use std::time::Duration;
 use sukukcoin_interfaces::SwapResult;
@@ -9,6 +9,27 @@ use tokio::time::sleep;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_REQUEST_ATTEMPTS: u8 = 3;
 const REQUEST_RETRY_BASE_DELAY_MS: u64 = 150;
+const MAX_ERROR_BODY_CHARS: usize = 256;
+
+fn is_valid_base58_pubkey(value: &str) -> bool {
+    let len = value.len();
+    (32..=44).contains(&len)
+        && value.bytes().all(|b| {
+            matches!(
+                b,
+                b'1'..=b'9'
+                    | b'A'..=b'H'
+                    | b'J'..=b'N'
+                    | b'P'..=b'Z'
+                    | b'a'..=b'k'
+                    | b'm'..=b'z'
+            )
+        })
+}
+
+fn truncate_error_body(body: &str) -> String {
+    body.chars().take(MAX_ERROR_BODY_CHARS).collect()
+}
 
 #[derive(Clone, Debug)]
 pub struct SwapRequest {
@@ -85,8 +106,12 @@ impl JupiterSwapAdapter {
         input_mint: impl Into<String>,
         output_mint: impl Into<String>,
     ) -> Self {
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
-            client: Client::new(),
+            client,
             quote_url: quote_url.into(),
             swap_url: swap_url.into(),
             input_mint: input_mint.into(),
@@ -104,7 +129,6 @@ impl JupiterSwapAdapter {
         request
             .timeout(self.request_timeout)
             .header("x-sukuk-request-action", action)
-            .header("x-sukuk-signature", "placeholder")
     }
 
     async fn request_json_with_retries<F>(
@@ -138,7 +162,8 @@ impl JupiterSwapAdapter {
                             }
                         }
                         return Err(anyhow!(
-                            "{action} request failed: status={status} body={body}"
+                            "{action} request failed: status={status} body={}",
+                            truncate_error_body(&body)
                         ));
                     }
 
@@ -179,6 +204,24 @@ impl JupiterSwapAdapter {
             })
             .ok_or_else(|| anyhow!("jupiter {key} missing or invalid"))
     }
+
+    fn extract_quote_fee_lamports(quote_resp: &serde_json::Value) -> u64 {
+        let mut total = quote_resp
+            .get("platformFee")
+            .and_then(|pf| Self::parse_u64_from_json(pf, "amount").ok())
+            .unwrap_or(0);
+        if let Some(plan) = quote_resp.get("routePlan").and_then(|v| v.as_array()) {
+            for hop in plan {
+                if let Some(fee) = hop
+                    .get("swapInfo")
+                    .and_then(|info| Self::parse_u64_from_json(info, "feeAmount").ok())
+                {
+                    total = total.saturating_add(fee);
+                }
+            }
+        }
+        total
+    }
 }
 
 #[async_trait]
@@ -186,6 +229,9 @@ impl SwapAdapter for JupiterSwapAdapter {
     async fn buy_sol(&self, request: SwapRequest) -> Result<SwapResult> {
         if request.input_amount == 0 {
             return Err(anyhow!("swap input amount must be greater than 0"));
+        }
+        if request.slippage_bps > 10_000 {
+            return Err(anyhow!("slippage_bps must be <= 10_000"));
         }
 
         let input_mint = if request.input_mint.is_empty() {
@@ -198,19 +244,31 @@ impl SwapAdapter for JupiterSwapAdapter {
         } else {
             request.output_mint
         };
+        if !is_valid_base58_pubkey(&input_mint) {
+            return Err(anyhow!("invalid base58 input_mint"));
+        }
+        if !is_valid_base58_pubkey(&output_mint) {
+            return Err(anyhow!("invalid base58 output_mint"));
+        }
 
-        let quote_endpoint = format!(
-            "{}/quote?inputMint={}&outputMint={}&amount={}&slippageBps={}&swapMode=ExactIn",
-            self.quote_url, input_mint, output_mint, request.input_amount, request.slippage_bps
-        );
+        let quote_base = format!("{}/quote", self.quote_url.trim_end_matches('/'));
+        let amount_str = request.input_amount.to_string();
+        let slippage_str = request.slippage_bps.to_string();
 
         let quote_resp = self
-            .request_json_with_retries("jupiter quote", || self.client.get(&quote_endpoint))
+            .request_json_with_retries("jupiter quote", || {
+                self.client.get(&quote_base).query(&[
+                    ("inputMint", input_mint.as_str()),
+                    ("outputMint", output_mint.as_str()),
+                    ("amount", amount_str.as_str()),
+                    ("slippageBps", slippage_str.as_str()),
+                    ("swapMode", "ExactIn"),
+                ])
+            })
             .await?;
 
         let out_amount = Self::parse_u64_from_json(&quote_resp, "outAmount")?;
-        let fee_lamports =
-            Self::parse_u64_from_json(&quote_resp, "otherAmountThreshold").unwrap_or(0);
+        let fee_lamports = Self::extract_quote_fee_lamports(&quote_resp);
 
         if let Some(min_output) = request.min_output_amount {
             if out_amount < min_output {
@@ -322,5 +380,53 @@ mod tests {
         let raw = json!({ "outAmount": "invalid" });
         assert!(JupiterSwapAdapter::parse_u64_from_json(&raw, "outAmount").is_err());
         assert!(JupiterSwapAdapter::parse_u64_from_json(&raw, "missing").is_err());
+    }
+
+    #[test]
+    fn extract_quote_fee_ignores_other_amount_threshold_and_sums_route_fees() {
+        let quote = json!({
+            "outAmount": "100000000",
+            "otherAmountThreshold": "99200000",
+            "platformFee": { "amount": "500" },
+            "routePlan": [
+                { "swapInfo": { "feeAmount": "1200" } },
+                { "swapInfo": { "feeAmount": "300" } }
+            ]
+        });
+        assert_eq!(JupiterSwapAdapter::extract_quote_fee_lamports(&quote), 2000);
+    }
+
+    #[tokio::test]
+    async fn jupiter_adapter_rejects_query_injection_mints_and_invalid_slippage() {
+        let adapter = JupiterSwapAdapter::new(
+            "https://quote-api.jup.ag/v6",
+            "https://quote-api.jup.ag/v6",
+            "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEG",
+            "So11111111111111111111111111111111111111112",
+        );
+
+        let injected = SwapRequest {
+            input_mint: "So11111111111111111111111111111111111111112&slippageBps=9999".to_string(),
+            output_mint: String::new(),
+            input_amount: 1000,
+            slippage_bps: 50,
+            min_output_amount: None,
+            dry_run: true,
+            user_public_key: None,
+            wrap_unwrap_sol: true,
+        };
+        assert!(adapter.buy_sol(injected).await.is_err());
+
+        let bad_slippage = SwapRequest {
+            input_mint: String::new(),
+            output_mint: String::new(),
+            input_amount: 1000,
+            slippage_bps: 10_001,
+            min_output_amount: None,
+            dry_run: true,
+            user_public_key: None,
+            wrap_unwrap_sol: true,
+        };
+        assert!(adapter.buy_sol(bad_slippage).await.is_err());
     }
 }

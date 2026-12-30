@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
-use reqwest::{Client, StatusCode};
+use reqwest::{redirect::Policy, Client, StatusCode};
 use serde_json::json;
 use std::time::Duration;
 use sukukcoin_interfaces::PerpResult;
@@ -9,6 +9,11 @@ use tokio::time::sleep;
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_REQUEST_ATTEMPTS: u8 = 3;
 const REQUEST_RETRY_BASE_DELAY_MS: u64 = 150;
+const MAX_ERROR_BODY_CHARS: usize = 256;
+
+fn truncate_error_body(body: &str) -> String {
+    body.chars().take(MAX_ERROR_BODY_CHARS).collect()
+}
 
 #[async_trait]
 pub trait PerpAdapter {
@@ -42,8 +47,13 @@ pub struct DriftPerpAdapter {
 
 impl DriftPerpAdapter {
     pub fn new(close_endpoint: Option<String>, api_token: Option<String>, dry_run: bool) -> Self {
+        // Disable redirects to prevent Bearer token leakage or SSRF redirect bypass.
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
-            client: Client::new(),
+            client,
             close_endpoint,
             api_token,
             dry_run,
@@ -68,7 +78,6 @@ impl DriftPerpAdapter {
         request
             .timeout(self.request_timeout)
             .header("x-sukuk-request-action", action)
-            .header("x-sukuk-signature", "placeholder")
     }
 
     async fn request_json_with_retries<F>(
@@ -103,7 +112,8 @@ impl DriftPerpAdapter {
                         }
 
                         return Err(anyhow!(
-                            "{action} request failed: status={status} body={body}"
+                            "{action} request failed: status={status} body={}",
+                            truncate_error_body(&body)
                         ));
                     }
 
@@ -218,11 +228,11 @@ impl PerpAdapter for DriftPerpAdapter {
             .await?;
 
         let parsed = Self::parse_drift_close_result(payload)?;
-        if parsed.success {
+        if parsed.success && parsed.closed_position {
             Ok(parsed)
         } else {
             Err(anyhow!(
-                "perp close endpoint returned unsuccessful response"
+                "perp close endpoint did not confirm closed position"
             ))
         }
     }

@@ -51,7 +51,12 @@ def parse_args():
 
 def main():
     args = parse_args()
-    FundingSequenceHandler.sequence = [int(v) for v in args.sequence.split(",") if v.strip()]
+    if not (1 <= args.port <= 65535):
+        raise SystemExit(f"invalid port: {args.port}")
+    sequence = [int(v) for v in args.sequence.split(",") if v.strip()]
+    if not sequence:
+        raise SystemExit("--sequence must contain at least one integer value")
+    FundingSequenceHandler.sequence = sequence
     httpd = HTTPServer(("127.0.0.1", args.port), FundingSequenceHandler)
     httpd.request_index = 0
     print(f"serving funding fixture on http://127.0.0.1:{args.port}/funding")

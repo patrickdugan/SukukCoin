@@ -1,11 +1,12 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
-use reqwest::Client;
-use reqwest::StatusCode;
+use reqwest::{redirect::Policy, Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sukukcoin_interfaces::{ExecutionContext, MarketId, StrategyAction};
@@ -15,10 +16,14 @@ use crate::adapters::{
     swap::{SwapAdapter, SwapRequest},
 };
 
+const FUNDING_REQUEST_TIMEOUT_SECS: u64 = 10;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct ExecutionState {
     last_observed_market: MarketId,
     last_observed_unix_secs: i64,
+    #[serde(default)]
+    last_observed_by_market: BTreeMap<u16, i64>,
     last_cycle_unix_secs: i64,
     paused_until_unix: i64,
     cumulative_realized_pnl: i64,
@@ -52,10 +57,32 @@ pub struct FundingSnapshotSource {
 
 impl FundingSnapshotSource {
     pub fn new(endpoint: impl Into<String>) -> Self {
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(FUNDING_REQUEST_TIMEOUT_SECS))
+            .build()
+            .unwrap_or_else(|_| Client::new());
         Self {
-            client: Client::new(),
+            client,
             endpoint: endpoint.into(),
         }
+    }
+
+    fn parse_funding_payload(payload: &Value) -> Result<FundingSample> {
+        let funding_bps = payload
+            .get("funding_bps")
+            .and_then(|v| v.as_i64())
+            .ok_or_else(|| anyhow!("funding payload missing valid i64 funding_bps"))?;
+        let observed_unix_secs = payload
+            .get("observed_unix_secs")
+            .and_then(|v| v.as_i64())
+            .filter(|ts| *ts > 0)
+            .ok_or_else(|| anyhow!("funding payload missing valid positive observed_unix_secs"))?;
+        Ok(FundingSample {
+            market: MarketId::SolPerp,
+            funding_bps,
+            observed_unix_secs,
+        })
     }
 }
 
@@ -76,17 +103,7 @@ impl FundingSnapshotProvider for FundingSnapshotSource {
             .json()
             .await
             .context("invalid funding payload format")?;
-        Ok(FundingSample {
-            market: MarketId::SolPerp,
-            funding_bps: payload
-                .get("funding_bps")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0),
-            observed_unix_secs: payload
-                .get("observed_unix_secs")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0),
-        })
+        Self::parse_funding_payload(&payload)
     }
 }
 
@@ -113,25 +130,52 @@ impl Executor {
     }
 
     pub async fn run_once(&self, reporter: &ExecutionReporter) -> Result<()> {
+        if self.cfg.max_funding_age_secs < 0
+            || self.cfg.max_cycle_loss_lamports < 0
+            || self.cfg.max_drawdown_lamports < 0
+            || self.cfg.circuit_breaker_pause_secs < 0
+            || self.cfg.swap_slippage_bps > 10_000
+        {
+            return Err(anyhow!("invalid negative or out-of-range guardrail configuration"));
+        }
+
         let mut state = self.load_state()?;
         let sample = self.funding_source.fetch_latest().await?;
         let now = now_unix();
 
         if state.paused_until_unix > now {
             return reporter
-                .record_pause(sample.market, state.paused_until_unix - now)
+                .record_pause(sample.market, state.paused_until_unix.saturating_sub(now))
                 .await;
         }
 
-        if sample.market == state.last_observed_market
-            && sample.observed_unix_secs <= state.last_observed_unix_secs
-        {
-            return reporter
-                .record_dedup(sample.market, sample.observed_unix_secs)
-                .await;
+        let market_key = sample.market as u16;
+        let last_market_ts = state
+            .last_observed_by_market
+            .get(&market_key)
+            .copied()
+            .or_else(|| {
+                if sample.market == state.last_observed_market && state.last_observed_unix_secs > 0
+                {
+                    Some(state.last_observed_unix_secs)
+                } else {
+                    None
+                }
+            });
+        if let Some(last_ts) = last_market_ts {
+            if sample.observed_unix_secs <= last_ts {
+                return reporter
+                    .record_dedup(sample.market, sample.observed_unix_secs)
+                    .await;
+            }
         }
 
-        let sample_age = now - sample.observed_unix_secs;
+        if sample.observed_unix_secs <= 0 {
+            return Err(anyhow!("funding sample timestamp must be positive"));
+        }
+        let sample_age = now
+            .checked_sub(sample.observed_unix_secs)
+            .ok_or_else(|| anyhow!("funding sample timestamp overflow"))?;
         if sample_age < 0 {
             return Err(anyhow!("funding sample timestamp is in the future"));
         }
@@ -139,6 +183,9 @@ impl Executor {
             state.last_skip_reason = Some(format!("stale funding sample: {}s old", sample_age));
             state.last_observed_market = sample.market;
             state.last_observed_unix_secs = sample.observed_unix_secs;
+            state
+                .last_observed_by_market
+                .insert(market_key, sample.observed_unix_secs);
             state.last_funding_bps = sample.funding_bps;
             self.save_state(&state)?;
             return Err(anyhow!("stale funding sample"));
@@ -147,6 +194,9 @@ impl Executor {
         if sample.funding_bps < self.cfg.funding_threshold_bps {
             state.last_observed_market = sample.market;
             state.last_observed_unix_secs = sample.observed_unix_secs;
+            state
+                .last_observed_by_market
+                .insert(market_key, sample.observed_unix_secs);
             state.last_funding_bps = sample.funding_bps;
             state.last_skip_reason = Some("below threshold".to_string());
             self.save_state(&state)?;
@@ -211,6 +261,9 @@ impl Executor {
         let guardrail_trigger = self.apply_guardrails(&mut state, realized_pnl, now);
 
         state.last_observed_unix_secs = sample.observed_unix_secs;
+        state
+            .last_observed_by_market
+            .insert(market_key, sample.observed_unix_secs);
         state.last_cycle_unix_secs = now;
         state.last_observed_market = sample.market;
         state.last_funding_bps = sample.funding_bps;
@@ -234,7 +287,11 @@ impl Executor {
             .await?;
         if let Some(reason) = guardrail_trigger {
             reporter
-                .record_guardrail(sample.market, reason, state.paused_until_unix - now)
+                .record_guardrail(
+                    sample.market,
+                    reason,
+                    state.paused_until_unix.saturating_sub(now),
+                )
                 .await?;
         }
 
@@ -260,7 +317,8 @@ impl Executor {
             .saturating_sub(state.cumulative_realized_pnl))
             > self.cfg.max_drawdown_lamports;
         if cycle_loss_exceeded || drawdown_exceeded {
-            state.paused_until_unix = now + self.cfg.circuit_breaker_pause_secs;
+            state.paused_until_unix =
+                now.saturating_add(self.cfg.circuit_breaker_pause_secs.max(0));
         }
 
         match (cycle_loss_exceeded, drawdown_exceeded) {
@@ -290,10 +348,32 @@ impl Executor {
     }
 
     fn save_state(&self, state: &ExecutionState) -> Result<()> {
-        let mut file = fs::File::create(&self.cfg.execution_state_path)
-            .with_context(|| format!("failed to open {}", self.cfg.execution_state_path))?;
         let payload = serde_json::to_string_pretty(state).context("failed to serialize state")?;
-        file.write_all(payload.as_bytes())?;
+        let target = PathBuf::from(&self.cfg.execution_state_path);
+        let tmp_name = format!(
+            "{}.tmp.{}",
+            self.cfg.execution_state_path,
+            std::process::id()
+        );
+        let tmp_path = PathBuf::from(&tmp_name);
+        {
+            let mut file = fs::File::create(&tmp_path)
+                .with_context(|| format!("failed to open temp state file {}", tmp_name))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+            }
+            file.write_all(payload.as_bytes())?;
+            file.sync_all()?;
+        }
+        fs::rename(&tmp_path, &target).with_context(|| {
+            let _ = fs::remove_file(&tmp_path);
+            format!(
+                "failed to atomically replace {}",
+                self.cfg.execution_state_path
+            )
+        })?;
         Ok(())
     }
 }
@@ -741,5 +821,102 @@ mod tests {
             2,
             "different market should bypass replay check"
         );
+    }
+
+    #[tokio::test]
+    async fn executor_blocks_alternating_market_replay() {
+        let state_path = mk_state_path("executor-alt-replay");
+        let cfg = test_exec_config(state_path.clone());
+        let swap_calls = Arc::new(AtomicUsize::new(0));
+        let perp_calls = Arc::new(AtomicUsize::new(0));
+        let swap = RecordingSwapAdapter {
+            calls: swap_calls.clone(),
+            result: sukukcoin_interfaces::SwapResult {
+                success: true,
+                input_amount: 100_000_000,
+                output_amount: 100_000_000,
+                fee_lamports: 1_000,
+                tx_ref: Some("mock-swap".to_string()),
+                error_message: None,
+            },
+        };
+        let perp = RecordingPerpAdapter {
+            calls: perp_calls.clone(),
+            result: sukukcoin_interfaces::PerpResult {
+                success: true,
+                closed_position: true,
+                pnl_lamports: 2_000,
+                tx_ref: Some("mock-perp".to_string()),
+                error_message: None,
+            },
+        };
+
+        let same_time = now_unix() - 1;
+        let samples = vec![
+            FundingSample {
+                market: MarketId::SolPerp,
+                funding_bps: 20,
+                observed_unix_secs: same_time,
+            },
+            FundingSample {
+                market: MarketId::Unknown,
+                funding_bps: 20,
+                observed_unix_secs: same_time,
+            },
+            // Replay of SolPerp at the same timestamp after switching markets must be blocked!
+            FundingSample {
+                market: MarketId::SolPerp,
+                funding_bps: 20,
+                observed_unix_secs: same_time,
+            },
+        ];
+        let provider = ReplayFundingProvider::new(samples);
+        let executor = Executor::new(cfg, Box::new(swap), Box::new(perp), Box::new(provider));
+        let reporter = ExecutionReporter::new();
+        executor.run_once(&reporter).await.unwrap();
+        executor.run_once(&reporter).await.unwrap();
+        executor.run_once(&reporter).await.unwrap();
+
+        assert_eq!(swap_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(perp_calls.load(Ordering::SeqCst), 2);
+        let _ = std::fs::remove_file(state_path);
+    }
+
+    #[test]
+    fn funding_payload_rejects_missing_or_non_positive_fields() {
+        assert!(FundingSnapshotSource::parse_funding_payload(&serde_json::json!({})).is_err());
+        assert!(FundingSnapshotSource::parse_funding_payload(
+            &serde_json::json!({"funding_bps": 12, "observed_unix_secs": 0})
+        )
+        .is_err());
+        assert!(FundingSnapshotSource::parse_funding_payload(
+            &serde_json::json!({"funding_bps": 12, "observed_unix_secs": -5})
+        )
+        .is_err());
+        let ok = FundingSnapshotSource::parse_funding_payload(
+            &serde_json::json!({"funding_bps": 25, "observed_unix_secs": 1_700_000_000}),
+        )
+        .unwrap();
+        assert_eq!(ok.funding_bps, 25);
+        assert_eq!(ok.observed_unix_secs, 1_700_000_000);
+    }
+
+    #[tokio::test]
+    async fn executor_rejects_negative_guardrails() {
+        let state_path = mk_state_path("executor-neg-guard");
+        let mut cfg = test_exec_config(state_path);
+        cfg.max_drawdown_lamports = -1;
+        let swap = RecordingSwapAdapter {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: failed_swap_result(),
+        };
+        let perp = RecordingPerpAdapter {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: failed_perp_result(),
+        };
+        let provider = ReplayFundingProvider::new(vec![]);
+        let executor = Executor::new(cfg, Box::new(swap), Box::new(perp), Box::new(provider));
+        let reporter = ExecutionReporter::new();
+        assert!(executor.run_once(&reporter).await.is_err());
     }
 }
